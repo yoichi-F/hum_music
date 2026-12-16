@@ -7,7 +7,7 @@ const { Midi } = midiPackage;
 const baseUrl = process.env.TEST_BASE_URL ?? 'http://127.0.0.1:5173';
 await mkdir('artifacts', { recursive: true });
 
-function makeWav({ silent = false, seconds = 2.8 } = {}) {
+function makeWav({ silent = false, seconds = 2.8, sustain = false, repeated = false } = {}) {
   const rate = 22050;
   const length = Math.ceil(rate * seconds);
   const buffer = Buffer.alloc(44 + length * 2);
@@ -17,11 +17,12 @@ function makeWav({ silent = false, seconds = 2.8 } = {}) {
   buffer.writeUInt16LE(16, 34); buffer.write('data', 36); buffer.writeUInt32LE(length * 2, 40);
   for (let i = 0; i < length; i++) {
     const time = i / rate - 0.2;
-    const note = Math.floor(time / 0.8);
-    const local = time - note * 0.8;
-    if (silent || note < 0 || note > 2 || local > 0.65) continue;
-    const frequency = 440 * 2 ** (([60, 64, 67][note] - 69) / 12);
-    const envelope = Math.min(1, local / 0.04, (0.65 - local) / 0.06);
+    const note = sustain ? 0 : Math.floor(time / 0.8);
+    const local = sustain ? time : time - note * 0.8;
+    const noteLength = sustain ? seconds - 0.4 : 0.65;
+    if (silent || time < 0 || note < 0 || note > 2 || local > noteLength) continue;
+    const frequency = 440 * 2 ** (((sustain || repeated ? 60 : [60, 64, 67][note]) - 69) / 12);
+    const envelope = Math.min(1, local / 0.04, (noteLength - local) / 0.06) * (sustain ? 0.7 + 0.25 * Math.sin(2 * Math.PI * 4 * time) : 1);
     const wave = Math.sin(2 * Math.PI * frequency * time) + 0.25 * Math.sin(4 * Math.PI * frequency * time);
     buffer.writeInt16LE(Math.round(wave * envelope * 10000), 44 + i * 2);
   }
@@ -73,6 +74,20 @@ async function checkBrowser(browser, label, { recording = false } = {}) {
   await page.screenshot({ path: `artifacts/${label}-score.png`, fullPage: true });
   console.log(`${label}: mobile layout, score rendering/editing, MIDI and restore passed${supportsAudio ? ' (with playback)' : ''}`);
 
+  await page.locator('#editor summary').click();
+  await page.locator('.pitch-down').nth(1).click();
+  await page.locator('.note-join').first().click();
+  assert.equal(await page.locator('.note-row').count(), 8);
+  const joinedDownload = page.waitForEvent('download');
+  await page.locator('#midi-button').click();
+  const joinedMidi = new Midi(await readFile(await (await joinedDownload).path()));
+  assert.equal(joinedMidi.tracks[0].notes.length, 8);
+  assert.ok(Math.abs(joinedMidi.tracks[0].notes[0].duration - 2 * 60 / 90) < 0.01);
+  await page.reload();
+  await page.locator('#notation svg').first().waitFor();
+  assert.equal(await page.locator('.note-row').count(), 8);
+  console.log(`${label}: manual sustain join, single MIDI note and persistence passed`);
+
   if (supportsAudio) {
   await page.locator('#file-input').setInputFiles({ name: 'melody.wav', mimeType: 'audio/wav', buffer: makeWav() });
   await page.locator('#source-card').waitFor();
@@ -86,6 +101,21 @@ async function checkBrowser(browser, label, { recording = false } = {}) {
   assert.ok(result.notes.length >= 2, `${label}: model found multiple notes`);
   assert.ok(result.rawNotes.some(note => [60, 64, 67].includes(note.pitchMidi)), `${label}: model found an expected pitch`);
   console.log(`${label}: real Basic Pitch inference passed (${result.notes.length} notes: ${result.notes.map(n => n.midi).join(', ')})`);
+
+  for (const [name, options, expected] of [
+    ['sustained', { sustain: true, seconds: 3.4 }, 1],
+    ['repeated', { repeated: true }, 3],
+  ]) {
+    await page.locator('#file-input').setInputFiles({ name: `${name}.wav`, mimeType: 'audio/wav', buffer: makeWav(options) });
+    await page.waitForFunction(() => !document.querySelector('#analyze-button').disabled);
+    await page.locator('#analyze-button').click();
+    await page.waitForFunction(() => document.querySelector('#progress-card').hidden, undefined, { timeout: 120_000 });
+    assert.match(await page.locator('#status').textContent(), /楽譜ができました/);
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('hum-score-v1')));
+    assert.equal(saved.notes.length, expected, `${label}: ${name}: ${JSON.stringify(saved.rawNotes)}`);
+    assert.ok(saved.notes.every(n => n.midi === 60));
+    console.log(`${label}: real model ${name} transcription passed (${saved.notes.length} notes)`);
+  }
 
   await page.locator('#file-input').setInputFiles({ name: 'silence.wav', mimeType: 'audio/wav', buffer: makeWav({ silent: true }) });
   await page.waitForFunction(() => !document.querySelector('#analyze-button').disabled);
