@@ -1,7 +1,7 @@
 import abcjs from 'abcjs';
 import { Midi } from '@tonejs/midi';
 import { Capture, decodeFile, MAX_SECONDS, resample, toWav } from './capture';
-import { DEMO_NOTES, melodyFromDetections, noteName, quantize, toAbc, type DetectedNote, type Note } from './music';
+import { audioEnvelope, DEMO_NOTES, joinNextNote, melodyFromDetections, mergeSustainedDetections, noteName, quantize, toAbc, type DetectedNote, type Note } from './music';
 import { Playback } from './playback';
 import './style.css';
 
@@ -74,7 +74,7 @@ $('app').innerHTML = `
           <label class="title-label">タイトル<input id="title" maxlength="80" value="わたしのメロディ" /></label>
           <div class="action-row"><button id="requantize-button" class="secondary small">リズムを整え直す</button><span>最初の音を曲の先頭に合わせます</span></div>
           <p class="fine-print">整え直すと、音符の手修正は元の採譜結果で置き換わります。</p>
-          <details id="editor"><summary>音符を手直しする <span id="note-count"></span></summary><p class="editor-hint">音の高さや長さを修正できます。削除した音の位置は休符になります。</p><div id="note-list"></div><button id="add-note-button" class="secondary small">＋ 末尾に音符を追加</button></details>
+          <details id="editor"><summary>音符を手直しする <span id="note-count"></span></summary><p class="editor-hint">音の高さや長さを修正できます。削除した音の位置は休符になります。同じ高さの音は「次とつなぐ」で、間の休符も含めて1音にできます。</p><div id="note-list"></div><button id="add-note-button" class="secondary small">＋ 末尾に音符を追加</button></details>
           <div class="export-row"><button id="midi-button" class="secondary">${icon('download')}MIDI</button><button id="abc-button" class="secondary">${icon('download')}楽譜（ABC）</button><button id="print-button" class="secondary">楽譜を印刷 / PDF</button></div>
           <p class="save-note" id="save-note">楽譜はこのブラウザに自動保存されます。録音音声は保存されません。</p>
         </div>
@@ -175,7 +175,8 @@ function renderEditor() {
     <div class="note-row" data-index="${index}"><span class="note-position">${Math.floor(n.start / settings().meter) + 1}<small>小節</small></span>
     <div class="pitch-control"><button class="pitch-down" aria-label="${index + 1}番目の音を半音下げる" ${n.midi <= 36 ? 'disabled' : ''}>−</button><strong>${noteName(n.midi)}</strong><button class="pitch-up" aria-label="${index + 1}番目の音を半音上げる" ${n.midi >= 96 ? 'disabled' : ''}>＋</button></div>
     <select aria-label="${index + 1}番目の音の長さ" class="note-duration">${[0.25, 0.5, 1, 1.5, 2, 3, 4].map((v, i) => `<option value="${v}" ${n.duration === v ? 'selected' : ''}>${['16分', '8分', '4分', '付点4分', '2分', '付点2分', '全音符'][i]}</option>`).join('')}${![0.25, 0.5, 1, 1.5, 2, 3, 4].includes(n.duration) ? `<option value="${n.duration}" selected>${n.duration}拍</option>` : ''}</select>
-    <button class="note-delete" aria-label="${index + 1}番目の音を削除">×</button></div>`).join('');
+    <button class="note-delete" aria-label="${index + 1}番目の音を削除">×</button></div>
+    ${notes[index + 1]?.midi === n.midi ? `<button class="note-join secondary small" data-index="${index}" aria-label="${index + 1}番目の音を次の同じ音とつなぐ">⌒ 次とつなぐ</button>` : ''}`).join('');
   $('note-count').textContent = `${notes.length}音`;
 }
 
@@ -275,6 +276,7 @@ async function analyze() {
     if (rms < 0.001) throw new Error('音声が小さいか、無音です。マイクに少し近づいて録音してください。');
     const peak = samples.reduce((max, v) => Math.max(max, Math.abs(v)), 0);
     if (peak > 0 && peak < 0.5) for (let i = 0; i < samples.length; i++) samples[i] *= 0.5 / peak;
+    const envelope = audioEnvelope(samples, 22050);
     worker = new Worker(new URL('./transcribe.worker.ts', import.meta.url), { type: 'module' });
     const thisWorker = worker;
     const duration = sourceBuffer.duration;
@@ -295,7 +297,7 @@ async function analyze() {
       } else if (data.type === 'result') {
         cleanup(); phase = 'idle';
         origin = sourceKind;
-        rawNotes = melodyFromDetections(data.notes, duration);
+        rawNotes = mergeSustainedDetections(melodyFromDetections(data.notes, duration), envelope);
         notes = quantize(rawNotes, validBpm(), Number(gridInput.value));
         renderScore();
         status(notes.length ? '楽譜ができました。再生して、テンポや音符を調整してみましょう。' : '音符を検出できませんでした。静かな場所で、はっきりした鼻歌を録音してみてください。', !notes.length);
@@ -362,6 +364,12 @@ $('requantize-button').addEventListener('click', () => {
 
 $('note-list').addEventListener('click', event => {
   const button = (event.target as HTMLElement).closest('button');
+  if (button?.classList.contains('note-join') && phase === 'idle') {
+    stopPlayback();
+    notes = joinNextNote(notes, Number(button.dataset.index));
+    renderScore(); status('同じ高さの2つの音を、1つの伸ばし音につなぎました。');
+    return;
+  }
   const row = button?.closest<HTMLElement>('.note-row');
   if (!button || !row || phase !== 'idle') return;
   const index = Number(row.dataset.index);

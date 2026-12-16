@@ -13,7 +13,7 @@ export class Playback {
     const origin = context.currentTime + 0.08;
     for (const note of notes) {
       const start = origin + note.start * 60 / bpm;
-      const duration = Math.max(0.08, note.duration * 60 / bpm * 0.92);
+      const duration = Math.max(0.08, note.duration * 60 / bpm);
       const oscillator = context.createOscillator();
       const gain = context.createGain();
       oscillator.type = 'triangle';
