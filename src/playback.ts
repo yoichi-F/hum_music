@@ -13,13 +13,13 @@ export class Playback {
     const origin = context.currentTime + 0.08;
     for (const note of notes) {
       const start = origin + note.start * 60 / bpm;
-      const duration = Math.max(0.08, note.duration * 60 / bpm);
+      const duration = Math.max(0.001, note.duration * 60 / bpm);
       const oscillator = context.createOscillator();
       const gain = context.createGain();
       oscillator.type = 'triangle';
       oscillator.frequency.value = 440 * 2 ** ((note.midi - 69) / 12);
       gain.gain.setValueAtTime(0, start);
-      gain.gain.linearRampToValueAtTime(0.18, start + 0.012);
+      gain.gain.linearRampToValueAtTime(0.18, start + Math.min(0.012, duration * 0.2));
       gain.gain.exponentialRampToValueAtTime(0.05, start + duration * 0.8);
       gain.gain.linearRampToValueAtTime(0, start + duration);
       oscillator.connect(gain).connect(context.destination);

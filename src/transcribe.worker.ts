@@ -1,12 +1,19 @@
 import * as tf from '@tensorflow/tfjs';
 import { BasicPitch, noteFramesToTime, outputToNotesPoly } from '@spotify/basic-pitch';
+import { transcribeCrepe } from './crepe';
+import type { Engine } from './engines';
 
 // One worker per transcription: terminating it releases all model/tensor memory,
 // including intermediate tensors retained by the upstream inference code.
-self.onmessage = async ({ data }: MessageEvent<{ samples: Float32Array; modelUrl: string }>) => {
+self.onmessage = async ({ data }: MessageEvent<{ samples: Float32Array; modelUrl: string; engine?: Engine }>) => {
   try {
     await tf.setBackend('cpu');
     await tf.ready();
+    if (data.engine === 'crepe') {
+      const notes = await transcribeCrepe(data.samples, data.modelUrl, progress => self.postMessage({ type: 'progress', progress }));
+      self.postMessage({ type: 'result', notes });
+      return;
+    }
     const basicPitch = new BasicPitch(data.modelUrl);
     await basicPitch.model;
     const frames: number[][] = [];

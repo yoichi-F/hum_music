@@ -8,7 +8,7 @@ export interface DetectedNote {
 export interface Note {
   id: string;
   midi: number;
-  start: number; // quarter-note beats, relative to the first detected note
+  start: number; // quarter-note beats; original rhythm keeps the recording's zero
   duration: number;
   velocity: number;
 }
@@ -168,40 +168,50 @@ function abcPitch(midi: number): string {
   return accidental + letter + ','.repeat(Math.max(0, 4 - octave));
 }
 
-export function toAbc(notes: Note[], settings: ScoreSettings): string {
+export function toAbcDocument(notes: Note[], settings: ScoreSettings) {
   const title = settings.title.replace(/[\r\n\[\]\\]/g, ' ').trim() || 'わたしのメロディ';
   const pitches = notes.map(n => n.midi).sort((a, b) => a - b);
   const clef = (pitches[Math.floor(pitches.length / 2)] ?? 64) < 60 ? 'bass' : 'treble';
   const barSize = settings.meter * 4;
-  const tokens: string[] = [];
+  const tokens: { text: string; id?: string }[] = [];
   let cursor = 0;
   let bar = 0;
-  function emit(pitch: string, length: number) {
+  function emit(pitch: string, length: number, id?: string) {
     let remaining = Math.max(1, Math.round(length));
     while (remaining > 0) {
       const space = barSize - (cursor % barSize);
       const available = Math.min(remaining, space);
       const part = [16, 12, 8, 6, 4, 3, 2, 1].find(v => v <= available)!;
       const tie = pitch !== 'z' && remaining > part ? '-' : '';
-      tokens.push(`${pitch}${part === 1 ? '' : part}${tie}`);
+      tokens.push({ text: `${pitch}${part === 1 ? '' : part}${tie}`, id });
       cursor += part;
       remaining -= part;
       if (cursor % barSize === 0) {
-        tokens.push('|');
+        tokens.push({ text: '|' });
         bar++;
-        if (bar % 2 === 0) tokens.push('\n');
+        if (bar % 2 === 0) tokens.push({ text: '\n' });
       }
     }
   }
   for (const n of [...notes].sort((a, b) => a.start - b.start)) {
-    const at = Math.round(n.start * 4);
+    // Projection for engraving only. Precise performance times remain in notes.
+    const at = Math.max(cursor, Math.round(n.start * 4));
     if (at > cursor) emit('z', at - cursor);
-    emit(abcPitch(n.midi), n.duration * 4);
+    const end = Math.max(at + 1, Math.round((n.start + n.duration) * 4));
+    emit(abcPitch(n.midi), end - at, n.id);
   }
   if (!notes.length) emit('z', barSize);
   else if (cursor % barSize) emit('z', barSize - cursor % barSize);
-  return `X:1\nT:${title}\nM:${settings.meter}/4\nL:1/16\nQ:1/4=${settings.bpm}\nK:C clef=${clef}\n${tokens.join(' ')}]`;
+  let abc = `X:1\nT:${title}\nM:${settings.meter}/4\nL:1/16\nQ:1/4=${settings.bpm}\nK:C clef=${clef}\n`;
+  const spans: { start: number; end: number; id: string }[] = [];
+  for (const token of tokens) {
+    if (token.id) spans.push({ start: abc.length, end: abc.length + token.text.length, id: token.id });
+    abc += token.text + ' ';
+  }
+  return { abc: abc.trimEnd() + ']', spans };
 }
+
+export const toAbc = (notes: Note[], settings: ScoreSettings) => toAbcDocument(notes, settings).abc;
 
 export const DEMO_NOTES: DetectedNote[] = [60, 62, 64, 67, 69, 67, 64, 62, 60].map((pitchMidi, i) => ({
   pitchMidi, startTimeSeconds: 0.3 + i * 0.5, durationSeconds: i === 8 ? 1 : 0.44, amplitude: 0.7,

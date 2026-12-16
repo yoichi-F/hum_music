@@ -1,8 +1,11 @@
 import abcjs from 'abcjs';
 import { Midi } from '@tonejs/midi';
 import { Capture, decodeFile, MAX_SECONDS, resample, toWav } from './capture';
-import { audioEnvelope, DEMO_NOTES, joinNextNote, melodyFromDetections, mergeSustainedDetections, noteName, quantize, toAbc, type DetectedNote, type Note } from './music';
+import { audioEnvelope, DEMO_NOTES, joinNextNote, melodyFromDetections, mergeSustainedDetections, noteName, quantize, toAbc, toAbcDocument, type DetectedNote, type Note } from './music';
 import { Playback } from './playback';
+import { ENGINE_NAMES, isEngine, sampleRateFor, type Engine } from './engines';
+import { changeNotationTempo, isRhythmMode, moveNoteStart, originalRhythm, type RhythmMode } from './timing';
+import { Timeline } from './timeline';
 import './style.css';
 
 const icons = {
@@ -56,6 +59,10 @@ $('app').innerHTML = `
           <label>拍子<select id="meter"><option value="4">4 / 4</option><option value="3">3 / 4</option></select></label>
           <label>音符の細かさ<select id="grid"><option value="0.5">8分音符</option><option value="0.25">16分音符</option><option value="1">4分音符</option></select></label>
         </div>
+        <div class="model-picker"><label for="engine">採譜モデル</label><select id="engine"><option value="basic-pitch">Basic Pitch</option><option value="crepe">CREPE（軽量版・単旋律）</option></select></div>
+        <p class="model-hint">同じ録音をモデルを切り替えて試せます。再採譜すると音符の手修正を置き換えます。</p>
+        <div class="model-picker"><label for="rhythm-mode">リズム</label><select id="rhythm-mode"><option value="original">元のリズムを維持</option><option value="quantized">拍に合わせて整える</option></select></div>
+        <p class="model-hint">選んだ方法は、採譜または「選んだリズムで作り直す」で適用します。</p>
         <div class="progress-card" id="progress-card" hidden>
           <div><span class="spinner"></span><strong id="progress-label">音声を準備しています…</strong><button id="cancel-button" class="text-button">中止</button></div>
           <progress id="progress" max="1" value="0" aria-label="採譜の進行状況"></progress>
@@ -70,9 +77,17 @@ $('app').innerHTML = `
           <div id="notation" hidden></div>
         </div>
         <p class="status" id="status" role="status" aria-live="polite">録音ボタンを押すか、音声ファイルを選んで始めましょう。</p>
+        <p id="timing-info" class="model-hint" hidden></p>
+        <section id="timing-panel" class="timing-panel" hidden aria-label="音符の開始タイミングを調整">
+          <div class="small-heading">音符の位置を微調整<span>左右にドラッグできます</span></div>
+          <div class="timing-scroll"><svg id="timing-svg" height="150" role="group" aria-label="秒単位の音符タイムライン"></svg></div>
+          <p id="selected-note" class="editor-hint"></p>
+          <div class="timing-controls"><button id="timing-earlier" class="secondary">← 20ms前</button><label>開始（秒）<input id="timing-start" type="number" inputmode="decimal" min="0" step="0.001" aria-label="選択した音符の開始秒" /></label><button id="timing-later" class="secondary">20ms後 →</button></div>
+          <p class="editor-hint">五線譜の音符をタップしても選べます。開始だけを動かし、音の終わりは維持します。前の音と重なるときは前の音を短くします。</p>
+        </section>
         <div class="score-actions" id="score-actions" hidden>
           <label class="title-label">タイトル<input id="title" maxlength="80" value="わたしのメロディ" /></label>
-          <div class="action-row"><button id="requantize-button" class="secondary small">リズムを整え直す</button><span>最初の音を曲の先頭に合わせます</span></div>
+          <div class="action-row"><button id="requantize-button" class="secondary small">選んだリズムで作り直す</button><span>拍への整形は最初の音を曲の先頭に合わせます</span></div>
           <p class="fine-print">整え直すと、音符の手修正は元の採譜結果で置き換わります。</p>
           <details id="editor"><summary>音符を手直しする <span id="note-count"></span></summary><p class="editor-hint">音の高さや長さを修正できます。削除した音の位置は休符になります。同じ高さの音は「次とつなぐ」で、間の休符も含めて1音にできます。</p><div id="note-list"></div><button id="add-note-button" class="secondary small">＋ 末尾に音符を追加</button></details>
           <div class="export-row"><button id="midi-button" class="secondary">${icon('download')}MIDI</button><button id="abc-button" class="secondary">${icon('download')}楽譜（ABC）</button><button id="print-button" class="secondary">楽譜を印刷 / PDF</button></div>
@@ -83,7 +98,7 @@ $('app').innerHTML = `
     <section class="how-it-works"><div><span>01</span><h3>浮かんだら、歌う。</h3><p>短いフレーズを、いつもの声で。</p></div><div><span>02</span><h3>音が、楽譜になる。</h3><p>鼻歌の高さと長さを、音符に変換。</p></div><div><span>03</span><h3>あなたらしく、整える。</h3><p>聴きながら直して、MIDIで持ち出す。</p></div></section>
   </main>
   <footer><span class="footer-brand">hum.</span><span>小さなひらめきに、五線譜を。</span><a href="https://github.com/spotify/basic-pitch-ts" target="_blank" rel="noreferrer">Powered by Spotify Basic Pitch ↗</a></footer>
-  <dialog id="help-dialog"><div class="dialog-top"><h2>鼻歌を楽譜にするには</h2><button id="close-help" class="text-button" aria-label="閉じる">✕</button></div><ol><li>「鼻歌を録音する」を押し、マイクを許可します。</li><li>ひとつのメロディを1〜30秒歌い、停止します。</li><li>録音を確認して「この音声を楽譜にする」を押します。</li><li>テンポ・拍子・音符の細かさを選び、「リズムを整え直す」で調整します。</li><li>音符を手直しし、再生や保存を楽しみましょう。</li></ol><p>声の揺れや周囲の音で、音符がずれることがあります。伴奏なしの、はっきりした短い鼻歌がおすすめです。最初の音を第1小節の先頭とし、弱起・三連符・調号の自動推定には対応していません。</p><p>iPhoneではSafariでHTTPSのURLを開いてください。着信や画面ロックで録音が中断されることがあります。PDFは印刷画面から保存できます。</p><p>音声は端末内で処理します。インターネット接続は、アプリと採譜モデルの読み込みに必要です。Spotifyへのログインは不要です。</p></dialog>
+  <dialog id="help-dialog"><div class="dialog-top"><h2>鼻歌を楽譜にするには</h2><button id="close-help" class="text-button" aria-label="閉じる">✕</button></div><ol><li>「鼻歌を録音する」を押し、マイクを許可します。</li><li>ひとつのメロディを1〜30秒歌い、停止します。</li><li>録音を確認して「この音声を楽譜にする」を押します。</li><li>テンポ・拍子・音符の細かさを選び、「選んだリズムで作り直す」で調整します。</li><li>音符を手直しし、再生や保存を楽しみましょう。</li></ol><p>声の揺れや周囲の音で、音符がずれることがあります。伴奏なしの、はっきりした短い鼻歌がおすすめです。「元のリズムを維持」は検出した時刻で再生します。五線譜とABC・PDFは近似表示です。「拍に合わせて整える」は最初の音を第1小節の先頭にそろえます。弱起・三連符・調号の自動推定には対応していません。</p><p>iPhoneではSafariでHTTPSのURLを開いてください。着信や画面ロックで録音が中断されることがあります。PDFは印刷画面から保存できます。</p><p>音声は端末内で処理します。インターネット接続は、アプリと採譜モデルの読み込みに必要です。Spotifyへのログインは不要です。</p></dialog>
 `;
 
 type Phase = 'idle' | 'starting' | 'recording' | 'stopping' | 'loading' | 'analyzing';
@@ -97,6 +112,11 @@ let worker: Worker | undefined;
 let job = 0;
 let notes: Note[] = [];
 let rawNotes: DetectedNote[] = [];
+let resultEngine: Engine | undefined;
+let appliedRhythm: RhythmMode = 'original';
+let lastBpm = 100;
+let selectedNoteId = '';
+let timingBase: Note[] | undefined;
 let origin: 'recording' | 'file' | 'demo' | 'saved' = 'recording';
 let playing = false;
 const playback = new Playback();
@@ -107,6 +127,66 @@ const gridInput = $<HTMLSelectElement>('grid');
 const titleInput = $<HTMLInputElement>('title');
 const playButton = $<HTMLButtonElement>('play-button');
 const fileInput = $<HTMLInputElement>('file-input');
+const engineInput = $<HTMLSelectElement>('engine');
+const rhythmInput = $<HTMLSelectElement>('rhythm-mode');
+const timingInput = $<HTMLInputElement>('timing-start');
+const timeline = new Timeline($('timing-svg') as unknown as SVGSVGElement, index => {
+  stopPlayback(); timingBase = notes.map(note => ({ ...note })); selectNote(index);
+}, (index, seconds, commit) => adjustTiming(index, seconds, commit), () => {
+  if (timingBase) notes = timingBase;
+  timingBase = undefined; renderScore(); status('ドラッグを取り消しました。');
+});
+
+function rebuildRhythm() {
+  const bpm = validBpm();
+  appliedRhythm = isRhythmMode(rhythmInput.value) ? rhythmInput.value : 'original';
+  notes = appliedRhythm === 'original' ? originalRhythm(rawNotes, bpm) : quantize(rawNotes, bpm, Number(gridInput.value));
+  selectedNoteId = notes[0]?.id ?? '';
+}
+
+function selectNote(index: number, scroll = false) {
+  if (!notes[index]) return;
+  selectedNoteId = notes[index].id;
+  renderTiming();
+  if (scroll) {
+    const area = $('timing-panel').querySelector<HTMLElement>('.timing-scroll')!;
+    const rect = $('timing-svg').querySelector<SVGRectElement>(`[data-note-index="${index}"] rect`);
+    if (rect) area.scrollLeft = Math.max(0, Number(rect.getAttribute('x')) - area.clientWidth / 2);
+  }
+}
+
+function renderTiming() {
+  if (!notes.some(note => note.id === selectedNoteId)) selectedNoteId = notes[0]?.id ?? '';
+  const index = notes.findIndex(note => note.id === selectedNoteId);
+  const note = notes[index];
+  const bpm = Number(bpmInput.value) || lastBpm;
+  $('timing-panel').hidden = !note;
+  $('timing-info').hidden = !note;
+  $('timing-info').textContent = appliedRhythm === 'original'
+    ? '元のリズム：再生・MIDIは検出した時刻（先頭の無音も含む）を保持します。五線譜・ABC・PDFは16分音符単位の近似表示です。BPM変更は譜面上の拍の換算だけに反映します。'
+    : '拍に合わせたリズムです。微調整した時刻は再生・MIDIに反映し、五線譜・ABC・PDFは16分音符単位で近似します。';
+  if (note) {
+    $('selected-note').textContent = `${index + 1}番目 ${noteName(note.midi)} · 開始 ${(note.start * 60 / bpm).toFixed(3)}秒 / 終了 ${((note.start + note.duration) * 60 / bpm).toFixed(3)}秒`;
+    if (document.activeElement !== timingInput) timingInput.value = (note.start * 60 / bpm).toFixed(3);
+    timeline.render(notes, bpm, selectedNoteId, phase === 'idle');
+  }
+  $('note-list').querySelectorAll<HTMLElement>('.note-row').forEach((row, i) => row.classList.toggle('selected', notes[i]?.id === selectedNoteId));
+}
+
+function adjustTiming(index: number, seconds: number, commit = true) {
+  if (phase !== 'idle') return;
+  const bpm = validBpm();
+  notes = moveNoteStart(timingBase ?? notes, index, seconds * bpm / 60, bpm);
+  if (commit) {
+    timingBase = undefined;
+    stopPlayback(); renderScore();
+    const note = notes[index];
+    if (note) {
+      timingInput.value = (note.start * 60 / bpm).toFixed(3);
+      status(`開始位置を${(note.start * 60 / bpm).toFixed(3)}秒にしました。音の順序と最短20msを保つ範囲で調整します。`);
+    }
+  } else renderTiming();
+}
 
 function settings() {
   return { title: titleInput.value, bpm: Number(bpmInput.value), meter: Number(meterInput.value) as 3 | 4 };
@@ -147,11 +227,13 @@ function updateControls() {
     $<HTMLButtonElement>(id).disabled = busy;
   }
   $('editor').querySelectorAll('button, select').forEach(e => (e as HTMLButtonElement).disabled = busy);
-  [bpmInput, meterInput, gridInput, titleInput].forEach(e => e.disabled = busy);
+  [bpmInput, meterInput, gridInput, titleInput, engineInput, rhythmInput, timingInput].forEach(e => e.disabled = busy);
+  for (const id of ['timing-earlier', 'timing-later']) $<HTMLButtonElement>(id).disabled = busy || !notes.length;
   playButton.disabled = busy || !notes.length;
   buttonContents(playButton, playing ? 'stop' : 'play', playing ? '停止' : '再生');
   $('progress-card').hidden = phase !== 'analyzing';
   $<HTMLAudioElement>('source-audio').hidden = phase === 'recording' || phase === 'starting';
+  renderTiming();
 }
 
 function stopPlayback() {
@@ -163,7 +245,7 @@ function stopPlayback() {
 
 function persist() {
   try {
-    localStorage.setItem('hum-score-v1', JSON.stringify({ notes, rawNotes, ...settings(), grid: Number(gridInput.value), origin }));
+    localStorage.setItem('hum-score-v1', JSON.stringify({ notes, rawNotes, ...settings(), grid: Number(gridInput.value), origin, engine: engineInput.value, resultEngine, rhythmMode: rhythmInput.value, appliedRhythm }));
     $('save-note').textContent = '楽譜はこのブラウザに自動保存されます。録音音声は保存されません。';
   } catch {
     $('save-note').textContent = 'ブラウザに保存できませんでした。MIDIまたはABCファイルを保存してください。';
@@ -174,8 +256,9 @@ function renderEditor() {
   $('note-list').innerHTML = notes.map((n, index) => `
     <div class="note-row" data-index="${index}"><span class="note-position">${Math.floor(n.start / settings().meter) + 1}<small>小節</small></span>
     <div class="pitch-control"><button class="pitch-down" aria-label="${index + 1}番目の音を半音下げる" ${n.midi <= 36 ? 'disabled' : ''}>−</button><strong>${noteName(n.midi)}</strong><button class="pitch-up" aria-label="${index + 1}番目の音を半音上げる" ${n.midi >= 96 ? 'disabled' : ''}>＋</button></div>
-    <select aria-label="${index + 1}番目の音の長さ" class="note-duration">${[0.25, 0.5, 1, 1.5, 2, 3, 4].map((v, i) => `<option value="${v}" ${n.duration === v ? 'selected' : ''}>${['16分', '8分', '4分', '付点4分', '2分', '付点2分', '全音符'][i]}</option>`).join('')}${![0.25, 0.5, 1, 1.5, 2, 3, 4].includes(n.duration) ? `<option value="${n.duration}" selected>${n.duration}拍</option>` : ''}</select>
+    <select aria-label="${index + 1}番目の音の長さ" class="note-duration">${[0.25, 0.5, 1, 1.5, 2, 3, 4].map((v, i) => `<option value="${v}" ${n.duration === v ? 'selected' : ''}>${['16分', '8分', '4分', '付点4分', '2分', '付点2分', '全音符'][i]}</option>`).join('')}${![0.25, 0.5, 1, 1.5, 2, 3, 4].includes(n.duration) ? `<option value="${n.duration}" selected>${Number(n.duration.toFixed(3))}拍</option>` : ''}</select>
     <button class="note-delete" aria-label="${index + 1}番目の音を削除">×</button></div>
+    <button class="note-select text-button" data-index="${index}">${index + 1}番目の開始位置を調整</button>
     ${notes[index + 1]?.midi === n.midi ? `<button class="note-join secondary small" data-index="${index}" aria-label="${index + 1}番目の音を次の同じ音とつなぐ">⌒ 次とつなぐ</button>` : ''}`).join('');
   $('note-count').textContent = `${notes.length}音`;
 }
@@ -185,11 +268,27 @@ function renderScore(save = true) {
   $('notation').hidden = !notes.length;
   $('score-actions').hidden = !notes.length && !rawNotes.length;
   if (notes.length) {
-    abcjs.renderAbc('notation', toAbc(notes, settings()), {
+    const document = toAbcDocument(notes, settings());
+    abcjs.renderAbc('notation', document.abc, {
       responsive: 'resize', staffwidth: 650, paddingtop: 20, paddingbottom: 25,
       paddingleft: 12, paddingright: 12, add_classes: true,
+      selectTypes: ['note'], selectionColor: '#78943c',
+      clickListener: element => {
+        if (phase !== 'idle' || typeof element.startChar !== 'number') return;
+        const span = document.spans.find(span => element.startChar! >= span.start && element.startChar! < span.end);
+        if (span) selectNote(notes.findIndex(note => note.id === span.id), true);
+      },
     });
-    $('score-badge').textContent = origin === 'demo' ? 'サンプルの楽譜' : origin === 'saved' ? '保存した楽譜' : `${notes.length}音のメロディ`;
+    // Give sparse noteheads/stems a solid transparent hit area on touch screens.
+    $('notation').querySelectorAll<SVGGElement>('.abcjs-note').forEach(group => {
+      const box = group.getBBox();
+      const hit = window.document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      hit.setAttribute('x', String(box.x - 5)); hit.setAttribute('y', String(box.y - 4));
+      hit.setAttribute('width', String(box.width + 10)); hit.setAttribute('height', String(box.height + 8));
+      hit.setAttribute('fill', 'transparent'); hit.setAttribute('pointer-events', 'all');
+      group.append(hit);
+    });
+    $('score-badge').textContent = origin === 'demo' ? 'サンプルの楽譜' : `${resultEngine ? ENGINE_NAMES[resultEngine] : '保存した楽譜'} · ${notes.length}音`;
   } else {
     $('notation').replaceChildren();
     $('score-badge').textContent = 'まだ白紙の音楽ノート';
@@ -211,6 +310,7 @@ function setSource(buffer: AudioBuffer, label: string, kind: 'file' | 'recording
   $('source-label').textContent = `${label} · ${buffer.duration.toFixed(1)}秒`;
   origin = kind;
   notes = []; rawNotes = [];
+  resultEngine = undefined;
   renderScore();
   status('録音を確認したら「この音声を楽譜にする」を押してください。');
 }
@@ -266,17 +366,19 @@ async function analyze() {
   stopPlayback();
   phase = 'analyzing'; updateControls();
   const thisJob = ++job;
+  const engine: Engine = isEngine(engineInput.value) ? engineInput.value : 'basic-pitch';
+  const sampleRate = sampleRateFor(engine);
   $<HTMLProgressElement>('progress').value = 0;
-  $('progress-label').textContent = '音声と採譜モデルを準備しています…';
+  $('progress-label').textContent = `${ENGINE_NAMES[engine]}を準備しています…`;
   status('鼻歌のメロディを探しています。');
   try {
-    const samples = await resample(sourceBuffer);
+    const samples = await resample(sourceBuffer, sampleRate);
     if (thisJob !== job) return;
     const rms = Math.sqrt(samples.reduce((sum, v) => sum + v * v, 0) / samples.length);
     if (rms < 0.001) throw new Error('音声が小さいか、無音です。マイクに少し近づいて録音してください。');
     const peak = samples.reduce((max, v) => Math.max(max, Math.abs(v)), 0);
     if (peak > 0 && peak < 0.5) for (let i = 0; i < samples.length; i++) samples[i] *= 0.5 / peak;
-    const envelope = audioEnvelope(samples, 22050);
+    const envelope = audioEnvelope(samples, sampleRate);
     worker = new Worker(new URL('./transcribe.worker.ts', import.meta.url), { type: 'module' });
     const thisWorker = worker;
     const duration = sourceBuffer.duration;
@@ -293,20 +395,22 @@ async function analyze() {
       if (thisJob !== job) { cleanup(); return; }
       if (data.type === 'progress') {
         $<HTMLProgressElement>('progress').value = data.progress;
-        $('progress-label').textContent = `メロディを採譜しています… ${Math.round(data.progress * 100)}%`;
+        $('progress-label').textContent = `${ENGINE_NAMES[engine]}で採譜中… ${Math.round(data.progress * 100)}%`;
       } else if (data.type === 'result') {
         cleanup(); phase = 'idle';
         origin = sourceKind;
+        resultEngine = engine;
         rawNotes = mergeSustainedDetections(melodyFromDetections(data.notes, duration), envelope);
-        notes = quantize(rawNotes, validBpm(), Number(gridInput.value));
+        rebuildRhythm();
         renderScore();
         status(notes.length ? '楽譜ができました。再生して、テンポや音符を調整してみましょう。' : '音符を検出できませんでした。静かな場所で、はっきりした鼻歌を録音してみてください。', !notes.length);
       } else if (data.type === 'error') {
-        console.error('Basic Pitch:', data.message);
+        console.error(`${ENGINE_NAMES[engine]}:`, data.message);
         fail('採譜モデルを読み込めないか、解析に失敗しました。通信を確認し、短い音声でお試しください。');
       }
     };
-    thisWorker.postMessage({ samples, modelUrl: new URL(`${import.meta.env.BASE_URL}model/model.json`, location.href).href }, [samples.buffer]);
+    const modelPath = engine === 'crepe' ? 'model/crepe/model.json' : 'model/model.json';
+    thisWorker.postMessage({ samples, engine, modelUrl: new URL(`${import.meta.env.BASE_URL}${modelPath}`, location.href).href }, [samples.buffer]);
   } catch (error) {
     if (thisJob !== job) return;
     phase = 'idle'; updateControls(); status(errorMessage(error), true);
@@ -328,9 +432,10 @@ $('analyze-button').addEventListener('click', () => void analyze());
 $('cancel-button').addEventListener('click', cancelAnalysis);
 $('demo-button').addEventListener('click', () => {
   stopPlayback(); origin = 'demo';
+  resultEngine = undefined;
   rawNotes = DEMO_NOTES.map(n => ({ ...n }));
   bpmInput.value = '120'; gridInput.value = '0.5'; titleInput.value = 'ひだまりのメロディ';
-  notes = quantize(rawNotes, 120, 0.5);
+  rhythmInput.value = 'quantized'; lastBpm = 120; rebuildRhythm();
   renderScore();
   status('サンプルの楽譜です。再生・音符の修正・MIDI保存を試せます。鼻歌の採譜を試すには録音してください。');
 });
@@ -348,22 +453,35 @@ $<HTMLAudioElement>('source-audio').addEventListener('play', () => {
   playback.stop(); playing = false; updateControls();
 });
 
-for (const control of [bpmInput, meterInput, titleInput]) {
+for (const control of [meterInput, titleInput]) {
   control.addEventListener('change', () => {
     try { validBpm(); stopPlayback(); renderScore(); }
     catch (error) { status(errorMessage(error), true); }
   });
 }
-gridInput.addEventListener('change', () => status('「リズムを整え直す」を押すと、選んだ細かさで音符を並べ直します。'));
+bpmInput.addEventListener('change', () => {
+  try {
+    const bpm = validBpm(); stopPlayback();
+    if (appliedRhythm === 'original') notes = changeNotationTempo(notes, lastBpm, bpm);
+    lastBpm = bpm; renderScore();
+  } catch (error) { bpmInput.value = String(lastBpm); status(errorMessage(error), true); }
+});
+for (const control of [gridInput, rhythmInput]) control.addEventListener('change', () => status('「選んだリズムで作り直す」を押すと反映します。元のリズムを維持する場合、音符の細かさは再生時刻に影響しません。'));
+engineInput.addEventListener('change', () => {
+  stopPlayback();
+  status(sourceBuffer ? '「この音声を楽譜にする」を押すと、選んだモデルで同じ録音を採譜します。現在の楽譜は再採譜するまで保持されます。' : '録音するか音声ファイルを読み込み、選んだモデルで採譜してください。');
+  persist();
+});
 $('requantize-button').addEventListener('click', () => {
   try {
-    stopPlayback(); notes = quantize(rawNotes, validBpm(), Number(gridInput.value)); renderScore();
-    status('元の採譜結果から、リズムを整え直しました。');
+    stopPlayback(); rebuildRhythm(); renderScore();
+    status(appliedRhythm === 'original' ? '検出した元のタイミングに戻しました。先頭の無音も維持します。' : '元の採譜結果から、拍に合わせてリズムを整えました。');
   } catch (error) { status(errorMessage(error), true); }
 });
 
 $('note-list').addEventListener('click', event => {
   const button = (event.target as HTMLElement).closest('button');
+  if (button?.classList.contains('note-select')) { selectNote(Number(button.dataset.index), true); return; }
   if (button?.classList.contains('note-join') && phase === 'idle') {
     stopPlayback();
     notes = joinNextNote(notes, Number(button.dataset.index));
@@ -379,6 +497,18 @@ $('note-list').addEventListener('click', event => {
   if (button.classList.contains('note-delete')) notes.splice(index, 1);
   renderScore();
   status('音符を修正しました。');
+});
+for (const [id, amount] of [['timing-earlier', -0.02], ['timing-later', 0.02]] as const) {
+  $(id).addEventListener('click', () => {
+    const index = notes.findIndex(note => note.id === selectedNoteId);
+    if (index >= 0) { timingBase = undefined; adjustTiming(index, notes[index].start * 60 / validBpm() + amount); }
+  });
+}
+timingInput.addEventListener('change', () => {
+  const index = notes.findIndex(note => note.id === selectedNoteId);
+  const seconds = Number(timingInput.value);
+  if (index >= 0 && Number.isFinite(seconds) && timingInput.value !== '') { timingBase = undefined; adjustTiming(index, seconds); }
+  else { status('開始位置を秒数で入力してください。', true); timingInput.blur(); renderTiming(); }
 });
 $('note-list').addEventListener('change', event => {
   const select = event.target as HTMLSelectElement;
@@ -436,8 +566,8 @@ function restore() {
     let end = 0;
     const validNotes = value.notes.every((n: Note) => {
       const valid = Number.isInteger(n.midi) && n.midi >= 36 && n.midi <= 96 &&
-        Number.isFinite(n.start) && n.start >= end && n.start <= 256 && n.start * 4 % 1 === 0 &&
-        Number.isFinite(n.duration) && n.duration >= 0.25 && n.duration <= 128 && n.duration * 4 % 1 === 0 &&
+        Number.isFinite(n.start) && n.start >= end - 1e-7 && n.start <= 256 &&
+        Number.isFinite(n.duration) && n.duration >= 0.01 && n.duration <= 128 &&
         Number.isFinite(n.velocity) && n.velocity >= 0 && n.velocity <= 1;
       end = n.start + n.duration;
       return valid;
@@ -446,8 +576,13 @@ function restore() {
     notes = value.notes.map((n: Note, i: number) => ({ ...n, id: `restored-${i}` }));
     rawNotes = melodyFromDetections(value.rawNotes, 31);
     bpmInput.value = String(value.bpm); meterInput.value = String(value.meter); gridInput.value = String(value.grid);
+    lastBpm = value.bpm;
+    rhythmInput.value = isRhythmMode(value.rhythmMode) ? value.rhythmMode : 'quantized';
+    appliedRhythm = isRhythmMode(value.appliedRhythm) ? value.appliedRhythm : 'quantized';
     titleInput.value = typeof value.title === 'string' ? value.title.slice(0, 80) : 'わたしのメロディ';
     origin = value.origin === 'demo' ? 'demo' : 'saved';
+    engineInput.value = isEngine(value.engine) ? value.engine : 'basic-pitch';
+    resultEngine = origin === 'demo' ? undefined : isEngine(value.resultEngine) ? value.resultEngine : 'basic-pitch';
     renderScore(false);
     if (notes.length) status(origin === 'demo' ? '前回のサンプル楽譜を開きました。' : '前回の楽譜を開きました。録音音声は保存されていません。');
   } catch { /* Ignore stale or unavailable browser storage. */ }

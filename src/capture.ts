@@ -95,9 +95,9 @@ export class Capture {
   }
 }
 
-export async function resample(buffer: AudioBuffer): Promise<Float32Array> {
+export async function resample(buffer: AudioBuffer, rate = 22050): Promise<Float32Array> {
   if (buffer.duration > MAX_SECONDS + 0.1) throw new Error('30秒以内の音声を選んでください。');
-  const context = new OfflineAudioContext(1, Math.ceil(buffer.duration * 22050), 22050);
+  const context = new OfflineAudioContext(1, Math.ceil(buffer.duration * rate), rate);
   const source = context.createBufferSource();
   source.buffer = buffer;
   source.connect(context.destination);
